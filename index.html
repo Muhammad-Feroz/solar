@@ -1,0 +1,98 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; style-src 'self' 'unsafe-inline'; connect-src https://*.semsportal.com https://*.goodwe.com; form-action 'none'">
+<title>Solar</title>
+<link rel="manifest" href="manifest.json">
+<link rel="apple-touch-icon" href="icon.png">
+<link rel="icon" href="icon.png">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<style>
+:root { color-scheme: light dark;
+  --page: light-dark(#f4f4f1, #111110); --card: light-dark(#fff, #1e1e1c); --ink: light-dark(#0b0b0b, #fff);
+  --muted: light-dark(#5a5954, #b5b4ab); --line: light-dark(#d9d8d2, #3a3a37); --accent: light-dark(#a35f00, #eda100); }
+* { box-sizing: border-box; margin: 0; }
+body { background: var(--page); color: var(--ink); font: 16px/1.4 system-ui, sans-serif;
+  max-width: 480px; margin: auto; padding: calc(16px + env(safe-area-inset-top)) 16px calc(24px + env(safe-area-inset-bottom)); }
+header { display: flex; justify-content: space-between; align-items: baseline; gap: 12px; }
+h1 { font-size: 20px; } h2 { font-size: 17px; margin: 24px 0 10px; }
+small, .muted { color: var(--muted); font-size: 13px; }
+.card { background: var(--card); border-radius: 16px; padding: 14px; }
+svg { width: 100%; display: block; }
+svg circle { fill: var(--card); stroke: var(--line); stroke-width: 2; }
+svg .on { stroke: var(--accent); }
+svg text { text-anchor: middle; fill: var(--ink); font-size: 17px; font-weight: 650; }
+svg .label { fill: var(--muted); font-size: 12px; font-weight: 400; }
+svg path { fill: none; stroke: var(--line); stroke-width: 2; }
+svg path.on { stroke-width: 3; stroke-dasharray: 6 8; animation: flow 1s linear infinite; }
+svg path.back { animation-direction: reverse; }
+@keyframes flow { to { stroke-dashoffset: -14; } }
+@media (prefers-reduced-motion: reduce) { svg path.on { animation: none; } }
+#say { text-align: center; margin-top: 6px; }
+.chips { display: flex; flex-wrap: wrap; gap: 8px; }
+button, input { font: inherit; color: inherit; background: var(--card); border: 1px solid var(--line); border-radius: 12px; min-height: 44px; }
+button { padding: 0 13px; font-size: 14px; }
+button[aria-pressed=true] { border-color: var(--accent); box-shadow: inset 0 0 0 1px var(--accent); font-weight: 600; }
+.dates { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; margin: 10px 0; }
+.dates label { min-width: 0; } .dates input { width: 100%; padding: 0 10px; min-width: 0; }
+#totals { transition: opacity .15s; } #totals.busy { opacity: .45; }
+.net { text-align: center; margin-bottom: 8px; } .net b { display: block; font-size: 38px; line-height: 1.15; }
+.tiles { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; } .tiles b { display: block; font-size: 22px; }
+.note { border-left: 3px solid var(--accent); padding: 8px 12px; margin: 10px 0; background: var(--card); font-size: 14px; }
+#login { display: grid; gap: 12px; margin-top: 10vh; } #login input { width: 100%; padding: 0 12px; }
+#signOut { display: block; margin: 24px auto 0; color: var(--muted); }
+[hidden] { display: none !important; }
+.note:empty { display: none; }
+</style>
+</head>
+<body>
+<form id="login" class="card" hidden>
+  <h1>Sign in with SEMS</h1>
+  <p class="muted">Your details go only to GoodWe and stay on this device.</p>
+  <label><small>Email or username</small><input id="account" autocomplete="username" autocapitalize="none" required></label>
+  <label><small>Password</small><input id="password" type="password" autocomplete="current-password" required></label>
+  <label><small>Day of the month your bill starts (1–28)</small><input id="billingDay" type="number" inputmode="numeric" min="1" max="28" value="15" required></label>
+  <div class="note" id="loginError" role="alert"></div>
+  <button>Sign in</button>
+</form>
+<main id="app" hidden>
+<header><h1 id="name">Solar</h1><small id="updated">Loading…</small></header>
+<div class="note" id="liveError" role="status"></div>
+<section class="card" style="margin-top:12px" aria-label="Live power">
+<svg viewBox="0 0 340 290" aria-hidden="true">
+  <path id="p-solar" d="M170 92V145"/><path id="p-grid" d="M96 145H170"/>
+  <path id="p-battery" d="M170 198V145"/><path id="p-home" d="M170 145H244"/>
+  <g id="n-solar"><circle cx="170" cy="48" r="44"/><text class="label" x="170" y="40">☀️ Solar</text><text x="170" y="62">–</text></g>
+  <g id="n-grid"><circle cx="52" cy="145" r="44"/><text class="label" x="52" y="137">⚡ Grid</text><text x="52" y="159">–</text></g>
+  <g id="n-home"><circle cx="288" cy="145" r="44"/><text class="label" x="288" y="137">🏠 Home</text><text x="288" y="159">–</text></g>
+  <g id="n-battery"><circle cx="170" cy="242" r="44"/><text class="label" x="170" y="234">🔋 Battery</text><text x="170" y="256">–</text></g>
+</svg>
+<p id="say" class="muted"></p>
+</section>
+
+<h2>Energy totals</h2>
+<div class="chips" id="chips"></div>
+<div class="dates">
+  <label><small>From</small><input type="date" id="from" min="2010-01-01"></label>
+  <label><small>To</small><input type="date" id="to" min="2010-01-01"></label>
+</div>
+<div class="note" id="rangeNote" role="status"></div>
+<div id="totals">
+  <div class="card net"><small id="netLabel">Net grid</small><b id="net">–</b><small id="netInfo"></small></div>
+  <div class="tiles">
+    <div class="card"><small>☀️ Solar produced</small><b id="solar">–</b></div>
+    <div class="card"><small>🏠 Home used</small><b id="home">–</b></div>
+    <div class="card"><small>⬇️ Grid import</small><b id="imported">–</b></div>
+    <div class="card"><small>⬆️ Grid export</small><b id="exported">–</b></div>
+    <div class="card"><small>🔋 Battery charged</small><b id="charged">–</b></div>
+    <div class="card"><small>🔋 Battery used</small><b id="discharged">–</b></div>
+  </div>
+</div>
+<button type="button" id="signOut">Sign out</button>
+</main>
+<script type="module" src="main.js"></script>
+</body>
+</html>
