@@ -4,6 +4,7 @@ const ITEMS = {
   proSystemTotalStats: 'solar', proConsumStats: 'home', proPurchaseStats: 'imported',
   proGridStats: 'exported', proCharStats: 'charged', proDischarStats: 'discharged',
 };
+const DAY = 864e5;
 const OK = ['0', '00000'], EXPIRED = ['100002', 'C0602'];
 
 export class LoginRefused extends Error {}
@@ -37,11 +38,18 @@ export function md5(text) {
   return sum.map(v => [0, 8, 16, 24].map(s => (v >>> s & 255).toString(16).padStart(2, '0')).join('')).join('');
 }
 
+async function sha256(text) {
+  const hash = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(text));
+  return [...new Uint8Array(hash)].map(b => b.toString(16).padStart(2, '0')).join('');
+}
+
 async function signature(uid, token) {
   const ms = Date.now();
-  const hash = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(`${ms}@${uid}@${token}`));
-  return btoa([...new Uint8Array(hash)].map(b => b.toString(16).padStart(2, '0')).join('') + '@' + ms);
+  return btoa(`${await sha256(`${ms}@${uid}@${token}`)}@${ms}`);
 }
+
+/** Proves to the alert service that this is the same SEMS login, without sending the login itself. */
+export const fingerprint = (account, hash) => sha256(`solar-alerts:${account.toLowerCase()}:${hash}`);
 
 async function send(method, url, token, sign, body) {
   let response;
@@ -53,6 +61,7 @@ async function send(method, url, token, sign, body) {
     if (response.status === 401 || response.status === 403) return { code: EXPIRED[0] };
     if (response.ok) return await response.json();
   } catch { throw Error('Could not reach SEMS. Check your connection.'); }
+  if (response.status === 429) throw Error('SEMS is limiting requests. Wait a minute, then reopen the app.');
   throw Error(`SEMS returned HTTP ${response.status}`);
 }
 
@@ -105,10 +114,17 @@ export class Sems {
     };
   }
 
-  /** kWh totals from one YYYY-MM-DD to another, both included. */
-  async totals(from, to, today = iso(new Date())) {
-    if (to > today) to = today;
-    if (from > to) throw Error('The start date must be on or before the end date, and not in the future');
+  /** {day: {field: kWh}} from one YYYY-MM-DD to another, both included. */
+  days(from, to) {
+    // SEMS refuses too many requests (HTTP 429), so ranges inside a recent download reuse it.
+    const c = this.cache;
+    if (c && from >= c.from && to <= c.to && Date.now() - c.at < 5 * 60000) return c.days;
+    const fresh = this.cache = { from, to, at: Date.now(), days: this.fetchDays(from, to) };
+    fresh.days.catch(() => { if (this.cache === fresh) this.cache = null; });
+    return fresh.days;
+  }
+
+  async fetchDays(from, to) {
     const { id } = await this.station();
     // One request per year: SEMS answers ranges that cross New Year with zeros.
     const years = [];
@@ -118,17 +134,56 @@ export class Sems {
       startTime: (from > `${y}-01-01` ? from : `${y}-01-01`) + ' 00:00:00',
       endTime: (to < `${y}-12-31` ? to : `${y}-12-31`) + ' 23:59:59',
     })));
-    const sum = {}, seen = {};
+    const days = {};
     for (const { item, statisticsList } of replies.flatMap(r => r.dataList ?? [])) {
       const field = ITEMS[item];
       for (const { date, val } of field ? statisticsList ?? [] : []) {
-        if (number(val) === null) continue;
-        sum[field] = (sum[field] ?? 0) + number(val);
-        (seen[date] ??= new Set()).add(field);
+        if (number(val) !== null) (days[date] ??= {})[field] = number(val);
       }
     }
-    const days = Math.round((Date.parse(to) - Date.parse(from)) / 864e5) + 1;
-    const complete = Object.values(seen).filter(s => ['solar', 'home', 'imported', 'exported'].every(f => s.has(f)));
-    return { ...sum, days, missing: days - complete.length };
+    return days;
   }
+
+  async totals(from, to, today = iso(new Date())) {
+    if (to > today) to = today;
+    if (from > to) throw Error('The start date must be on or before the end date, and not in the future');
+    return sum(await this.days(from, to), from, to);
+  }
+}
+
+/** Totals of `days` between two dates, both included, and how many days lack data. */
+export function sum(days, from, to) {
+  const count = Math.round((Date.parse(to) - Date.parse(from)) / DAY) + 1;
+  const total = { days: count, missing: count };
+  for (const [date, values] of Object.entries(days)) {
+    if (date < from || date > to) continue;
+    for (const [field, kwh] of Object.entries(values)) total[field] = (total[field] ?? 0) + kwh;
+    if (['solar', 'home', 'imported', 'exported'].every(f => f in values)) total.missing--;
+  }
+  return total;
+}
+
+export const addDays = (date, n) => new Date(Date.parse(date) + n * DAY).toISOString().slice(0, 10);
+
+/**
+ * Bills, newest first, each with the meter runs inside it. Meters are read every month on `readingDay`,
+ * and the next bill starts the day after; a run lasts until the day before the next shift, and a reading splits it.
+ */
+export function bills(shifts, readingDay, today) {
+  const sorted = shifts.filter(s => s.date <= today).sort((a, b) => a.date < b.date ? -1 : 1);
+  if (!sorted.length) return [];
+  const ends = [], [year, month] = sorted[0].date.split('-').map(Number);
+  for (let n = month - 1; ; n++) {
+    const end = new Date(Date.UTC(year, n, readingDay)).toISOString().slice(0, 10);
+    if (end >= today) break;
+    if (end >= sorted[0].date) ends.push(end);
+  }
+  return [...ends, today].map((to, i) => {
+    const from = i ? addDays(ends[i - 1], 1) : sorted[0].date;
+    const runs = sorted.map(({ date, meter }, n) => {
+      const next = sorted[n + 1], end = next ? addDays(next.date, -1) : today;
+      return { meter, shifted: date, current: !next, from: date > from ? date : from, to: end < to ? end : to };
+    }).filter(r => r.from <= r.to);
+    return { from, to, current: i === ends.length, runs: runs.reverse() };
+  }).reverse();
 }

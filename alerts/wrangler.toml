@@ -1,0 +1,12 @@
+name = "solar-alerts"
+main = "worker.js"
+compatibility_date = "2026-12-01"
+
+[triggers]
+crons = ["0 1,7,13,19 * * *"]  # UTC: 6 am, noon, 6 pm and midnight in Pakistan
+
+[vars]
+TIME_ZONE = "Asia/Karachi"
+
+[[kv_namespaces]]
+binding = "STORE"

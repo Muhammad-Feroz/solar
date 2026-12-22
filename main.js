@@ -1,16 +1,21 @@
-import { Sems, LoginRefused, iso, md5 } from './sems.js';
+import { Sems, LoginRefused, iso, md5, fingerprint, bills, sum } from './sems.js';
 
 const $ = id => document.getElementById(id);
 const kwh = v => v == null ? '–' : v.toLocaleString(undefined, {maximumFractionDigits: 1}) + ' kWh';
 const kw = v => v == null ? '–' : Math.abs(v).toFixed(2) + ' kW';
-let sems, billingDay, active, rangeCall = 0;
+let sems, active, rangeCall = 0, meterCall = 0;
+
+// Kept apart from the sign-in, so signing out does not lose the meter dates.
+const meters = { limit: 200, readingDay: 28, alertLevels: [150, 180], names: [], shifts: [], savedAt: 0,
+  ...JSON.parse(localStorage.getItem('meters')) };
+meters.names = [...new Set([...meters.names, ...meters.shifts.map(s => s.meter)])];
 
 const day = (y, m, d) => new Date(y, m, d);
 function presets() {
   const now = new Date(), y = now.getFullYear(), m = now.getMonth(), d = now.getDate();
-  const c = d >= billingDay ? m : m - 1;
+  const read = d > meters.readingDay ? m : m - 1, start = meters.readingDay + 1;  // month of the last reading
   return {
-    'This bill': [day(y, c, billingDay), now], 'Last bill': [day(y, c - 1, billingDay), day(y, c, billingDay - 1)],
+    'This bill': [day(y, read, start), now], 'Last bill': [day(y, read - 1, start), day(y, read, meters.readingDay)],
     'Today': [now, now], '7 days': [day(y, m, d - 6), now], 'This month': [day(y, m, 1), now],
   };
 }
@@ -46,7 +51,8 @@ async function loadLive() {
     const d = await sems.live();
     $('liveError').textContent = '';
     $('name').textContent = d.name || 'Solar';
-    $('updated').textContent = d.updated ? 'Updated ' + d.updated.slice(5, 16).replace('T', ' ') : '';
+    $('updated').textContent = !d.updated ? '' : 'Updated ' +
+      (d.updated.slice(0, 10) === iso(new Date()) ? '' : shortDate(d.updated.slice(0, 10)) + ' ') + d.updated.slice(11, 16);
     // Each value is positive when it flows into the house, except home itself.
     for (const id of ['solar', 'grid', 'battery', 'home']) {
       const on = Math.abs(d[id] || 0) >= 0.01;
@@ -61,16 +67,220 @@ async function loadLive() {
   } catch (e) { if (e instanceof LoginRefused) return signOut(e.message); $('liveError').textContent = e.message; $('updated').textContent = 'Not live'; }
 }
 
+const units = v => v == null ? '–' : v.toLocaleString(undefined, { maximumFractionDigits: 1 });
+const shortDate = d => new Date(d + 'T12:00').toLocaleDateString(undefined, { day: 'numeric', month: 'short',
+  ...(d.slice(0, 4) !== iso(new Date()).slice(0, 4) && { year: 'numeric' }) });
+
+function saveMeters() {
+  meters.savedAt = Date.now();
+  localStorage.setItem('meters', JSON.stringify(meters));
+  metersChanged();
+  syncAlerts();
+}
+function metersChanged() {
+  showMeters();
+  if (active) pick(active);  // the bill shortcuts follow the reading day
+}
+
+const meterNames = () => [...meters.names].sort((a, b) => a.localeCompare(b, undefined, { numeric: true }));
+
+async function showMeters() {
+  const today = iso(new Date()), list = bills(meters.shifts, meters.readingDay, today), call = ++meterCall;
+  $('limit').value = meters.limit; $('readingDay').value = meters.readingDay;
+  meters.alertLevels.forEach((n, i) => { $('level' + i).value = n; });
+  $('openShift').textContent = list.length ? '⇄ Shift meter' : meters.names.length ? 'Start a meter' : 'Add first meter';
+  $('openAdd').hidden = !meters.names.length;
+  $('names').replaceChildren(...meterNames().map(name => {
+    const used = meters.shifts.some(s => s.meter === name);
+    return make('li', { className: 'row' }, make('span', {}, name), used ? make('small', {}, 'Has shifts')
+      : removeButton(name, `Remove ${name}?`, () => { meters.names = meters.names.filter(n => n !== name); }));
+  }));
+  $('running').hidden = !list.length;
+  drawBills(list, {});
+  if (!list.length) { $('meterNote').textContent = 'Choose the meter the load is on, and the date you put it there.'; return; }
+  let note = '';
+  try {
+    const days = await sems.days(list.at(-1).from, today);
+    if (call !== meterCall) return;
+    drawBills(list, days);
+    if (sum(days, list.at(-1).from, today).missing) note = 'Some days have no data, so units may be too low.';
+  } catch (e) {
+    if (e instanceof LoginRefused) return signOut(e.message);
+    note = e.message;
+  }
+  if (call === meterCall) $('meterNote').textContent = note;
+}
+
+function make(tag, props = {}, ...children) {
+  const node = Object.assign(document.createElement(tag), props);
+  node.append(...children);
+  return node;
+}
+
+function removeButton(what, question, remove) {
+  const button = make('button', { type: 'button', className: 'remove', textContent: '✕', onclick: () => {
+    if (confirm(question)) { remove(); saveMeters(); }
+  } });
+  button.setAttribute('aria-label', `Remove ${what}`);
+  return button;
+}
+
+function drawBills(list, days) {
+  const dates = x => `${shortDate(x.from)} – ${x.current && x.to === iso(new Date()) ? 'now' : shortDate(x.to)}`;
+  // A meter's units in a bill are the sum of all its runs in that bill.
+  const used = (bill, meter) => {
+    const parts = bill.runs.filter(r => r.meter === meter).map(r => sum(days, r.from, r.to).imported);
+    return parts.includes(undefined) ? undefined : parts.reduce((a, b) => a + b, 0);
+  };
+  const warn = v => (v > meters.limit ? '⚠️ ' : '') + units(v);
+
+  if (list.length) {
+    const bill = list[0], run = bill.runs[0], total = sum(days, bill.from, bill.to);
+    $('meterName').textContent = `${run.meter} is running now`;
+    $('meterSince').textContent = `Load shifted ${shortDate(run.shifted)}`;
+    $('billGrid').textContent = units(total.imported); $('billHome').textContent = units(total.home);
+    $('billSince').textContent = `All meters, this bill: ${dates(bill)}`;
+    $('perMeter').replaceChildren(...meterNames().map(meter => {
+      const v = used(bill, meter), left = meters.limit - v;
+      const bar = make('progress', { max: meters.limit, value: Math.min(v ?? 0, meters.limit) });
+      bar.setAttribute('aria-label', `${meter} units against the limit`);
+      return make('li', {},
+        make('div', { className: 'row' }, make('span', {}, (meter === run.meter ? '🟢 ' : '') + meter), make('b', {}, `${units(v)} units`)),
+        bar, make('small', {}, v == null ? '' : left >= 0 ? `${units(left)} left of ${meters.limit}`
+          : `⚠️ Over the ${meters.limit} limit by ${units(-left)}`));
+    }));
+  }
+
+  $('history').replaceChildren(...list.map(bill => {
+    const names = [...new Set(bill.runs.map(r => r.meter))].sort();
+    const box = make('details', { className: 'card box', open: bill.current },
+      make('summary', {}, bill.current ? `This bill: ${dates(bill)}` : dates(bill),
+        make('small', {}, bill.current ? '' : ' · ' + names.map(n => `${n}: ${warn(used(bill, n))}`).join(', '))));
+    const rows = bill.runs.map(run => make('li', { className: 'row' },
+      make('button', { type: 'button', className: 'run row', onclick: () => {
+        $('from').value = run.from; $('to').value = run.to; active = null; loadRange();
+        $('totalsTitle').scrollIntoView({ behavior: 'smooth' });
+      } }, make('span', {}, run.meter, make('small', {}, dates(run))), make('b', {}, `${units(sum(days, run.from, run.to).imported)} units`)),
+      // A run carried over from the last bill is removed there, where its shift date is.
+      ...(run.shifted === run.from ? [removeButton(`${run.meter} from ${shortDate(run.from)}`,
+        `Remove the shift to ${run.meter} on ${shortDate(run.from)}? Its days will count for the meter before it.`,
+        () => { meters.shifts = meters.shifts.filter(s => s.date !== run.shifted); })] : [])));
+    box.append(make('ul', {}, ...rows));
+    return box;
+  }));
+}
+
+$('openShift').onclick = () => {
+  const today = iso(new Date()), running = bills(meters.shifts, meters.readingDay, today)[0]?.runs[0].meter;
+  const names = meterNames(), other = names.find(n => n !== running);
+  $('shiftTitle').textContent = running ? 'Shift meter' : names.length ? 'Start a meter' : 'Add first meter';
+  $('runningNow').textContent = running ? `🟢 Running now: ${running}` : 'Which meter is the load on, and since when?';
+  $('meterBox').hidden = !names.length; $('newMeterBox').hidden = names.length > 0;
+  $('meter').replaceChildren(...names.map(n => new Option(n === running ? `${n} (running now)` : n, n)));
+  if (other) $('meter').value = other;
+  $('newMeter').value = ''; $('shiftDate').value = $('shiftDate').max = today;
+  $('shiftDialog').showModal();
+};
+$('cancelShift').onclick = () => $('shiftDialog').close();
+$('shift').onsubmit = e => {
+  e.preventDefault();
+  const meter = $('meter').value || $('newMeter').value.trim(), date = $('shiftDate').value;
+  if (!meter) return $('newMeter').focus();
+  const clash = meters.shifts.find(s => s.date === date);
+  if (clash && !confirm(`${clash.meter} already starts on ${shortDate(date)}. Replace it with ${meter}?`)) return;
+  meters.shifts = [...meters.shifts.filter(s => s !== clash), { date, meter }];
+  if (!meters.names.includes(meter)) meters.names.push(meter);
+  $('shiftDialog').close(); saveMeters();
+};
+$('openAdd').onclick = $('openAdd2').onclick = () => {
+  if (!meters.names.length) return $('openShift').onclick();
+  $('addName').value = `Meter ${meters.names.length + 1}`;
+  $('addDialog').showModal(); $('addName').select();
+};
+$('cancelAdd').onclick = () => $('addDialog').close();
+$('add').onsubmit = e => {
+  e.preventDefault();
+  const name = $('addName').value.trim();
+  if (!name) return;
+  if (meters.names.some(n => n.toLowerCase() === name.toLowerCase())) return alert(`${name} is already in your list.`);
+  meters.names.push(name);
+  $('addDialog').close(); saveMeters();
+};
+$('readingDay').onchange = () => {
+  const n = Math.round($('readingDay').value);
+  if (n >= 1 && n <= 28) meters.readingDay = n;
+  saveMeters();
+};
+$('limit').onchange = () => { if ($('limit').value >= 1) { meters.limit = +$('limit').value; saveMeters(); } };
+
+meters.alertLevels.forEach((_, i) => {
+  $('level' + i).onchange = () => { if ($('level' + i).value >= 1) meters.alertLevels[i] = +$('level' + i).value; saveMeters(); };
+});
+
+async function alerts(method, body) {
+  let response;
+  try {
+    response = await fetch(localStorage.getItem('alertsUrl'), { method, body: body && JSON.stringify(body), signal: AbortSignal.timeout(20000),
+      headers: { authorization: await fingerprint(sems.account, sems.hash), 'content-type': 'application/json' } });
+  } catch { throw Error('Could not reach the alert service'); }
+  const data = await response.json().catch(() => ({}));
+  if (!response.ok) throw Error(data.error ?? `The alert service returned HTTP ${response.status}`);
+  return data;
+}
+
+/** The newest copy of the meter dates wins, so every device and the alert service agree. */
+async function syncAlerts() {
+  $('alertsUrl').value = localStorage.getItem('alertsUrl') ?? '';
+  $('testEmail').hidden = true;
+  if (!localStorage.getItem('alertsUrl')) { $('alertsStatus').textContent = 'Not set up yet, so no emails will be sent.'; return; }
+  try {
+    const { meters: remote, status } = await alerts('GET');
+    if (remote && remote.savedAt > meters.savedAt) {
+      Object.assign(meters, remote);
+      localStorage.setItem('meters', JSON.stringify(meters));
+      metersChanged();
+    } else if (meters.savedAt !== remote?.savedAt && (meters.savedAt || meters.shifts.length)) await alerts('PUT', meters);
+    $('testEmail').hidden = false;
+    $('alertsStatus').textContent = !status ? '✅ Connected. The first check runs within 6 hours.'
+      : status.error ? `⚠️ Last check failed: ${status.error}`
+      : `✅ Last checked ${new Date(status.at).toLocaleString(undefined, { dateStyle: 'medium', timeStyle: 'short' })}: ${status.meter} at ${units(status.used)} units`;
+  } catch (e) { $('alertsStatus').textContent = `⚠️ ${e.message}`; }
+}
+$('alertsUrl').onchange = () => {
+  const url = $('alertsUrl').value.trim();
+  if (!url) localStorage.removeItem('alertsUrl');
+  else if (/^https:\/\/[a-z0-9.-]+\.workers\.dev\/?$/i.test(url)) localStorage.setItem('alertsUrl', url);
+  else { $('alertsStatus').textContent = '⚠️ The address should look like https://solar-alerts.name.workers.dev'; return; }
+  syncAlerts();
+};
+$('testEmail').onclick = async () => {
+  $('testEmail').disabled = true;
+  try { await alerts('POST'); $('alertsStatus').textContent = '✅ Test email sent. Check your spam folder too.'; }
+  catch (e) { $('alertsStatus').textContent = `⚠️ ${e.message}`; }
+  $('testEmail').disabled = false;
+};
+
+function showPage() {
+  const name = ['usage', 'settings'].find(p => location.hash === '#' + p) ?? 'home';
+  for (const p of ['home', 'usage', 'settings']) $('page-' + p).hidden = p !== name;
+  for (const a of document.querySelectorAll('nav a')) {
+    if (a.hash === '#' + name) a.setAttribute('aria-current', 'page'); else a.removeAttribute('aria-current');
+  }
+  scrollTo(0, 0);
+}
+addEventListener('hashchange', showPage);
+showPage();
+
 function start(saved) {
   sems = new Sems(saved.account, saved.hash);
-  billingDay = saved.billingDay;
   $('login').hidden = true; $('app').hidden = false;
   $('chips').replaceChildren(...Object.keys(presets()).map(name => {
     const b = document.createElement('button');
     b.type = 'button'; b.textContent = name; b.onclick = () => pick(name);
     return b;
   }));
-  pick('This bill'); loadLive();
+  showMeters();  // first: it downloads the widest range, which the totals below then reuse
+  pick('This bill'); loadLive(); syncAlerts();
 }
 function signOut(message = '') {
   localStorage.removeItem('solar');  // also stops a refused password being retried, which could lock the account
@@ -80,7 +290,7 @@ function signOut(message = '') {
 $('login').onsubmit = async e => {
   e.preventDefault();
   const button = $('login').querySelector('button');
-  const saved = { account: $('account').value.trim(), hash: md5($('password').value), billingDay: +$('billingDay').value };
+  const saved = { account: $('account').value.trim(), hash: md5($('password').value) };
   button.disabled = true; $('loginError').textContent = '';
   try {
     await new Sems(saved.account, saved.hash).login();
@@ -93,7 +303,12 @@ $('login').onsubmit = async e => {
 $('signOut').onclick = () => signOut();
 $('from').onchange = $('to').onchange = () => { active = null; loadRange(); };
 const refresh = () => { if (sems && !document.hidden) loadLive(); };
-document.addEventListener('visibilitychange', () => { if (sems && !document.hidden && active) pick(active); refresh(); });
+document.addEventListener('visibilitychange', () => {
+  if (!sems || document.hidden) return;
+  showMeters();
+  if (active) pick(active);
+  refresh(); syncAlerts();
+});
 setInterval(refresh, 60000);
 
 const saved = JSON.parse(localStorage.getItem('solar'));
