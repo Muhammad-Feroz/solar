@@ -22,7 +22,7 @@ function presets() {
 function pick(name) {
   const [a, b] = presets()[name];
   $('from').value = iso(a); $('to').value = iso(b);
-  active = name; loadRange();
+  active = name; return loadRange();
 }
 
 async function loadRange() {
@@ -255,7 +255,7 @@ $('alertsUrl').onchange = () => {
 };
 $('testEmail').onclick = async () => {
   $('testEmail').disabled = true;
-  try { await alerts('POST'); $('alertsStatus').textContent = '✅ Test email sent. Check your spam folder too.'; }
+  try { await alerts('POST'); await syncAlerts(); $('alertsStatus').textContent += '. Test email sent; check your spam folder too.'; }
   catch (e) { $('alertsStatus').textContent = `⚠️ ${e.message}`; }
   $('testEmail').disabled = false;
 };
@@ -303,11 +303,16 @@ $('login').onsubmit = async e => {
 $('signOut').onclick = () => signOut();
 $('from').onchange = $('to').onchange = () => { active = null; loadRange(); };
 const refresh = () => { if (sems && !document.hidden) loadLive(); };
+// Reloads the data, not the page: with no signal a page reload would leave the Home Screen app on an error screen.
+const refreshAll = () => Promise.all([showMeters(), active ? pick(active) : loadRange(), loadLive(), syncAlerts()]);
+$('refresh').onclick = async () => {
+  $('refresh').disabled = true;
+  sems.cache = null;
+  await refreshAll();
+  $('refresh').disabled = false;
+};
 document.addEventListener('visibilitychange', () => {
-  if (!sems || document.hidden) return;
-  showMeters();
-  if (active) pick(active);
-  refresh(); syncAlerts();
+  if (sems && !document.hidden) refreshAll();
 });
 setInterval(refresh, 60000);
 

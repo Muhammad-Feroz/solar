@@ -18,7 +18,7 @@
 body { background: var(--page); color: var(--ink); font: 16px/1.4 system-ui, sans-serif;
   max-width: 480px; margin: auto; padding: calc(16px + env(safe-area-inset-top)) 16px calc(96px + env(safe-area-inset-bottom)); }
 header { display: flex; justify-content: space-between; align-items: baseline; gap: 12px; }
-header small { flex-shrink: 0; }
+header { align-items: center; } header span { flex-shrink: 0; } #refresh { width: 44px; padding: 0; font-size: 20px; margin-left: 6px; } #refresh:disabled { opacity: .4; }
 h1 { font-size: 20px; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; } h2 { font-size: 17px; margin: 24px 0 10px; }
 small, .muted { color: var(--muted); font-size: 13px; }
 .card { background: var(--card); border-radius: 16px; padding: 14px; }
@@ -83,7 +83,7 @@ input[type=date] { appearance: none; -webkit-appearance: none; display: block; t
   <button>Sign in</button>
 </form>
 <main id="app" hidden>
-<header><h1 id="name">Solar</h1><small id="updated">Loading…</small></header>
+<header><h1 id="name">Solar</h1><span><small id="updated">Loading…</small> <button type="button" id="refresh" aria-label="Refresh">↻</button></span></header>
 <div class="note" id="liveError" role="status"></div>
 <section id="page-home">
 <section class="card" style="margin-top:12px" aria-label="Live power">
@@ -153,7 +153,7 @@ input[type=date] { appearance: none; -webkit-appearance: none; display: block; t
   <p class="muted">Change these any time, for example 120 and 150 in winter. Units are checked every 6 hours.</p>
   <label><small>Alert service address</small><input id="alertsUrl" type="url" autocapitalize="none" placeholder="https://solar-alerts.name.workers.dev"></label>
   <p id="alertsStatus" role="status"></p>
-  <button type="button" id="testEmail" hidden>Send a test email</button>
+  <button type="button" id="testEmail" hidden>Send a test email and check now</button>
 </div>
 <h2>Account</h2>
 <button type="button" id="signOut">Sign out</button>

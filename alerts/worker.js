@@ -44,13 +44,16 @@ export async function check(env, now = new Date()) {
     const [first, second] = [...meters.alertLevels].sort((a, b) => a - b);
     const level = used >= second ? second : used >= first ? first : 0;
     // The limits are part of the key, so changing them mid-bill starts the alerts afresh.
-    const key = `${bill.from}|${meter}|${first}|${second}`, sent = await env.STORE.get('sent', 'json') ?? {};
-    if (level > (sent[key] ?? 0)) {
+    const key = `${bill.from}|${meter}|${first}|${second}`, sent = await env.STORE.get('sent', 'json') ?? {}, before = sent[key] ?? 0;
+    if (level > before) {
       const units = used.toFixed(1), left = meters.limit - used;
       await email(env, level === second ? `Shift now: ${meter} is at ${units} units` : `Get ready: ${meter} is at ${units} units`,
         `${meter} has used ${units} grid units in this bill (since ${bill.from}).\n`
         + (left >= 0 ? `${left.toFixed(1)} units are left before the ${meters.limit} limit.` : `It is over the ${meters.limit} limit by ${(-left).toFixed(1)} units.`)
         + `\n\nAfter you shift the load, open the app and tap Shift meter.`);
+    }
+    // Units only fall when the shift dates are corrected; storing the lower level lets the alert fire again.
+    if (level !== before) {
       // Only this bill is kept, so the record never grows.
       const kept = Object.entries(sent).filter(([k]) => k.startsWith(bill.from));
       await env.STORE.put('sent', JSON.stringify({ ...Object.fromEntries(kept), [key]: level }));
@@ -79,6 +82,7 @@ export default {
       }
       if (request.method === 'POST') {
         await email(env, 'Solar alerts are working', 'This is a test from your solar app.');
+        await check(env);
         return reply(200, {});
       }
       const meters = request.method === 'PUT' && await request.json().catch(() => null);

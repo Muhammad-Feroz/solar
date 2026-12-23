@@ -61,7 +61,7 @@ async function send(method, url, token, sign, body) {
     if (response.status === 401 || response.status === 403) return { code: EXPIRED[0] };
     if (response.ok) return await response.json();
   } catch { throw Error('Could not reach SEMS. Check your connection.'); }
-  if (response.status === 429) throw Error('SEMS is limiting requests. Wait a minute, then reopen the app.');
+  if (response.status === 429) throw Error('SEMS is limiting requests. Wait a minute, then tap ↻.');
   throw Error(`SEMS returned HTTP ${response.status}`);
 }
 
