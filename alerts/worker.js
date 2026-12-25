@@ -1,6 +1,6 @@
 // Cloudflare Worker: keeps the meter dates and, every 6 hours, emails when the running meter nears its limit.
 // Secrets: SEMS_ACCOUNT, SEMS_PASSWORD, RESEND_KEY, ALERT_EMAIL. Setting: TIME_ZONE. Storage: STORE (KV).
-import { Sems, LoginRefused, md5, fingerprint, bills, sum } from '../sems.js';
+import { Sems, LoginRefused, md5, fingerprint, bills, runUnits } from '../sems.js';
 
 const CORS = { 'Access-Control-Allow-Origin': '*', 'Access-Control-Allow-Headers': 'authorization, content-type',
   'Access-Control-Allow-Methods': 'GET, PUT, POST' };
@@ -11,7 +11,8 @@ const whole = (n, min, max) => Number.isInteger(n) && n >= min && n <= max;
 function valid(m) {
   const name = s => typeof s === 'string' && s.length > 0 && s.length <= 30;
   return m && Array.isArray(m.shifts) && m.shifts.length <= 1000 && Array.isArray(m.names) && m.names.length <= 50
-    && m.names.every(name) && m.shifts.every(s => name(s?.meter) && /^\d{4}-\d\d-\d\d$/.test(s.date))
+    && m.names.every(name) && m.shifts.every(s => name(s?.meter) && /^\d{4}-\d\d-\d\d$/.test(s.date)
+      && (s.time === undefined || /^\d\d:\d\d$/.test(s.time)))
     && whole(m.readingDay, 1, 28) && Number.isFinite(m.limit) && Number.isFinite(m.savedAt)
     && Array.isArray(m.alertLevels) && m.alertLevels.length === 2 && m.alertLevels.every(n => Number.isFinite(n) && n >= 1);
 }
@@ -36,9 +37,11 @@ export async function check(env, now = new Date()) {
     const bill = meters && bills(meters.shifts, meters.readingDay, today)[0];
     if (!bill) return;
     const { meter } = bill.runs[0];
-    const days = await new Sems(env.SEMS_ACCOUNT, md5(env.SEMS_PASSWORD)).days(bill.from, today);
+    const sems = new Sems(env.SEMS_ACCOUNT, md5(env.SEMS_PASSWORD));
+    const days = await sems.days(bill.from, today);
+    const shares = await sems.shares(meters.shifts.filter(s => s.date >= bill.from), today);
     const used = bill.runs.filter(r => r.meter === meter)
-      .reduce((total, r) => total + (sum(days, r.from, r.to).imported ?? 0), 0);
+      .reduce((total, r) => total + (runUnits(days, shares, r) ?? 0), 0);
     Object.assign(status, { meter, used });
 
     const [first, second] = [...meters.alertLevels].sort((a, b) => a - b);

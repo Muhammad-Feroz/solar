@@ -61,7 +61,7 @@ ul { list-style: none; padding: 0; } #perMeter li { border-top: 1px solid var(--
 .row > :last-child { flex-shrink: 0; } .row small { display: block; }
 .box li { margin-top: 8px; } .run { flex: 1; min-width: 0; text-align: left; padding: 8px 12px; } .remove { width: 44px; padding: 0; }
 /* iPhones otherwise size date boxes to their text and let them overflow. */
-input[type=date] { appearance: none; -webkit-appearance: none; display: block; text-align: left; } input::-webkit-date-and-time-value { text-align: left; }
+input[type=date], input[type=time] { appearance: none; -webkit-appearance: none; display: block; text-align: left; } input::-webkit-date-and-time-value { text-align: left; }
 @media (min-width: 640px) {
   body { max-width: 960px; padding-left: calc(16px + env(safe-area-inset-left)); padding-right: calc(16px + env(safe-area-inset-right)); }
   #page-home, #page-usage { display: grid; gap: 0 20px; align-items: start; }
@@ -133,7 +133,7 @@ input[type=date] { appearance: none; -webkit-appearance: none; display: block; t
 </div>
 <div>
 <h2>Meter shifts</h2>
-<p class="muted">Tap a shift to see its full totals.</p>
+<p class="muted">Tap a shift to see totals for its days, counted as whole days.</p>
 <div id="history"></div>
 </div>
 </section>
@@ -167,7 +167,8 @@ input[type=date] { appearance: none; -webkit-appearance: none; display: block; t
     <label id="meterBox"><small>Shift to</small><select id="meter"></select></label>
     <label id="newMeterBox"><small>Meter name</small><input id="newMeter" maxlength="30" placeholder="Meter 1"></label>
     <label><small>Date</small><input type="date" id="shiftDate" min="2010-01-01" required></label>
-    <p class="muted">All of that day's units count for this meter.</p>
+    <label><small>Time</small><input type="time" id="shiftTime" required></label>
+    <p class="muted">Units before this time stay with the old meter.</p>
     <div class="pair"><button type="button" id="cancelShift">Cancel</button><button class="primary">Save</button></div>
   </form>
 </dialog>

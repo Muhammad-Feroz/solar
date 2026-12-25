@@ -1,4 +1,4 @@
-import { Sems, LoginRefused, iso, md5, fingerprint, bills, sum } from './sems.js';
+import { Sems, LoginRefused, iso, md5, fingerprint, addDays, bills, runUnits, sum } from './sems.js';
 
 const $ = id => document.getElementById(id);
 const kwh = v => v == null ? '–' : v.toLocaleString(undefined, {maximumFractionDigits: 1}) + ' kWh';
@@ -71,6 +71,9 @@ const units = v => v == null ? '–' : v.toLocaleString(undefined, { maximumFrac
 const shortDate = d => new Date(d + 'T12:00').toLocaleDateString(undefined, { day: 'numeric', month: 'short',
   ...(d.slice(0, 4) !== iso(new Date()).slice(0, 4) && { year: 'numeric' }) });
 
+const clock = time => new Date(`2000-01-01T${time}`).toLocaleTimeString(undefined, { hour: 'numeric', minute: '2-digit' });
+const timeNow = () => new Date().toTimeString().slice(0, 5);
+
 function saveMeters() {
   meters.savedAt = Date.now();
   localStorage.setItem('meters', JSON.stringify(meters));
@@ -96,13 +99,18 @@ async function showMeters() {
       : removeButton(name, `Remove ${name}?`, () => { meters.names = meters.names.filter(n => n !== name); }));
   }));
   $('running').hidden = !list.length;
-  drawBills(list, {});
+  drawBills(list, {}, {});
   if (!list.length) { $('meterNote').textContent = 'Choose the meter the load is on, and the date you put it there.'; return; }
   let note = '';
   try {
     const days = await sems.days(list.at(-1).from, today);
+    // A finished day's split never changes, so it is kept and SEMS is not asked again.
+    const known = JSON.parse(localStorage.getItem('shares')) ?? {};
+    const shares = await sems.shares(meters.shifts, today, known);
+    localStorage.setItem('shares', JSON.stringify(Object.fromEntries(
+      Object.entries(shares).filter(([at]) => at.slice(0, 10) < addDays(today, -1)))));
     if (call !== meterCall) return;
-    drawBills(list, days);
+    drawBills(list, days, shares);
     if (sum(days, list.at(-1).from, today).missing) note = 'Some days have no data, so units may be too low.';
   } catch (e) {
     if (e instanceof LoginRefused) return signOut(e.message);
@@ -125,11 +133,12 @@ function removeButton(what, question, remove) {
   return button;
 }
 
-function drawBills(list, days) {
-  const dates = x => `${shortDate(x.from)} – ${x.current && x.to === iso(new Date()) ? 'now' : shortDate(x.to)}`;
+function drawBills(list, days, shares) {
+  const at = (date, time) => shortDate(date) + (time && time !== '00:00' && time !== '24:00' ? `, ${clock(time)}` : '');
+  const dates = x => `${at(x.from, x.start)} – ${x.current && x.to === iso(new Date()) ? 'now' : at(x.to, x.end)}`;
   // A meter's units in a bill are the sum of all its runs in that bill.
   const used = (bill, meter) => {
-    const parts = bill.runs.filter(r => r.meter === meter).map(r => sum(days, r.from, r.to).imported);
+    const parts = bill.runs.filter(r => r.meter === meter).map(r => runUnits(days, shares, r));
     return parts.includes(undefined) ? undefined : parts.reduce((a, b) => a + b, 0);
   };
   const warn = v => (v > meters.limit ? '⚠️ ' : '') + units(v);
@@ -137,7 +146,7 @@ function drawBills(list, days) {
   if (list.length) {
     const bill = list[0], run = bill.runs[0], total = sum(days, bill.from, bill.to);
     $('meterName').textContent = `${run.meter} is running now`;
-    $('meterSince').textContent = `Load shifted ${shortDate(run.shifted)}`;
+    $('meterSince').textContent = `Load shifted ${at(run.shift.date, run.shift.time)}`;
     $('billGrid').textContent = units(total.imported); $('billHome').textContent = units(total.home);
     $('billSince').textContent = `All meters, this bill: ${dates(bill)}`;
     $('perMeter').replaceChildren(...meterNames().map(meter => {
@@ -160,11 +169,11 @@ function drawBills(list, days) {
       make('button', { type: 'button', className: 'run row', onclick: () => {
         $('from').value = run.from; $('to').value = run.to; active = null; loadRange();
         $('totalsTitle').scrollIntoView({ behavior: 'smooth' });
-      } }, make('span', {}, run.meter, make('small', {}, dates(run))), make('b', {}, `${units(sum(days, run.from, run.to).imported)} units`)),
+      } }, make('span', {}, run.meter, make('small', {}, dates(run))), make('b', {}, `${units(runUnits(days, shares, run))} units`)),
       // A run carried over from the last bill is removed there, where its shift date is.
-      ...(run.shifted === run.from ? [removeButton(`${run.meter} from ${shortDate(run.from)}`,
-        `Remove the shift to ${run.meter} on ${shortDate(run.from)}? Its days will count for the meter before it.`,
-        () => { meters.shifts = meters.shifts.filter(s => s.date !== run.shifted); })] : [])));
+      ...(run.startsHere ? [removeButton(`${run.meter} from ${at(run.from, run.start)}`,
+        `Remove the shift to ${run.meter} on ${at(run.from, run.start)}? Its units will count for the meter before it.`,
+        () => { meters.shifts = meters.shifts.filter(s => s !== run.shift); })] : [])));
     box.append(make('ul', {}, ...rows));
     return box;
   }));
@@ -178,17 +187,20 @@ $('openShift').onclick = () => {
   $('meterBox').hidden = !names.length; $('newMeterBox').hidden = names.length > 0;
   $('meter').replaceChildren(...names.map(n => new Option(n === running ? `${n} (running now)` : n, n)));
   if (other) $('meter').value = other;
-  $('newMeter').value = ''; $('shiftDate').value = $('shiftDate').max = today;
+  $('newMeter').value = ''; $('shiftDate').value = $('shiftDate').max = today; $('shiftTime').value = timeNow();
   $('shiftDialog').showModal();
 };
 $('cancelShift').onclick = () => $('shiftDialog').close();
 $('shift').onsubmit = e => {
   e.preventDefault();
-  const meter = $('meter').value || $('newMeter').value.trim(), date = $('shiftDate').value;
+  const meter = $('meter').value || $('newMeter').value.trim(), date = $('shiftDate').value, time = $('shiftTime').value;
   if (!meter) return $('newMeter').focus();
-  const clash = meters.shifts.find(s => s.date === date);
-  if (clash && !confirm(`${clash.meter} already starts on ${shortDate(date)}. Replace it with ${meter}?`)) return;
-  meters.shifts = [...meters.shifts.filter(s => s !== clash), { date, meter }];
+  if (date === iso(new Date()) && time > timeNow()) return alert('That time has not come yet.');
+  // Shifts saved before times existed have none: saving the same one again gives it a time.
+  const same = meters.shifts.find(s => s.date === date && !s.time && s.meter === meter);
+  const clash = same ?? meters.shifts.find(s => s.date === date && (s.time ?? '00:00') === time);
+  if (clash && !same && !confirm(`${clash.meter} already starts then. Replace it with ${meter}?`)) return;
+  meters.shifts = [...meters.shifts.filter(s => s !== clash), { date, time, meter }];
   if (!meters.names.includes(meter)) meters.names.push(meter);
   $('shiftDialog').close(); saveMeters();
 };

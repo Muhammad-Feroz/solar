@@ -144,6 +144,31 @@ export class Sems {
     return days;
   }
 
+  /** The part (0 to 1) of a day's grid import that was used before `time`, from minute-by-minute power. */
+  async importShare(date, time) {
+    const { id } = await this.station();
+    const data = await this.call('POST', '/sems-plant/api/v1/hems/power/statisticsAndPreV2', {
+      stationId: id, items: ['pGrid'], timeScale: 1, timeZone: 0,
+      startTime: `${date} 00:00:00`, endTime: `${date} 23:59:59`,
+    });
+    let before = 0, all = 0;
+    for (const { tp, power } of data.dataList?.find(s => s.item === 'pGrid')?.powerData ?? []) {
+      const kw = Math.max(0, -number(power));  // SEMS: negative while importing
+      all += kw;
+      if (tp.slice(11, 16) < time) before += kw;
+    }
+    return all ? before / all : 0;
+  }
+
+  /** {'date time': share} for every shift made during a day; `known` holds shares already worked out. */
+  async shares(shifts, today, known = {}) {
+    const out = {};
+    for (const { date, time } of shifts) {
+      if (time && date <= today) out[`${date} ${time}`] = known[`${date} ${time}`] ?? await this.importShare(date, time);
+    }
+    return out;
+  }
+
   async totals(from, to, today = iso(new Date())) {
     if (to > today) to = today;
     if (from > to) throw Error('The start date must be on or before the end date, and not in the future');
@@ -165,12 +190,15 @@ export function sum(days, from, to) {
 
 export const addDays = (date, n) => new Date(Date.parse(date) + n * DAY).toISOString().slice(0, 10);
 
+const startOf = shift => `${shift.date} ${shift.time ?? '00:00'}`;
+
 /**
  * Bills, newest first, each with the meter runs inside it. Meters are read every month on `readingDay`,
- * and the next bill starts the day after; a run lasts until the day before the next shift, and a reading splits it.
+ * and the next bill starts the day after; a run lasts until the next shift, and a reading splits it.
+ * `start` and `end` are the times on the run's first and last day.
  */
 export function bills(shifts, readingDay, today) {
-  const sorted = shifts.filter(s => s.date <= today).sort((a, b) => a.date < b.date ? -1 : 1);
+  const sorted = shifts.filter(s => s.date <= today).sort((a, b) => startOf(a) < startOf(b) ? -1 : 1);
   if (!sorted.length) return [];
   const ends = [], [year, month] = sorted[0].date.split('-').map(Number);
   for (let n = month - 1; ; n++) {
@@ -180,10 +208,21 @@ export function bills(shifts, readingDay, today) {
   }
   return [...ends, today].map((to, i) => {
     const from = i ? addDays(ends[i - 1], 1) : sorted[0].date;
-    const runs = sorted.map(({ date, meter }, n) => {
-      const next = sorted[n + 1], end = next ? addDays(next.date, -1) : today;
-      return { meter, shifted: date, current: !next, from: date > from ? date : from, to: end < to ? end : to };
+    const runs = sorted.map((shift, n) => {
+      const next = sorted[n + 1], startsHere = shift.date >= from;
+      const run = { meter: shift.meter, shift, startsHere, current: !next,
+        from: startsHere ? shift.date : from, start: startsHere && shift.time || '00:00', to, end: '24:00' };
+      if (next && next.date <= to) Object.assign(run, next.time ? { to: next.date, end: next.time } : { to: addDays(next.date, -1) });
+      return run;
     }).filter(r => r.from <= r.to);
     return { from, to, current: i === ends.length, runs: runs.reverse() };
   }).reverse();
+}
+
+/** Grid units of one run, with its first and last day split at the shift times. */
+export function runUnits(days, shares, run) {
+  const { imported } = sum(days, run.from, run.to);
+  if (imported === undefined) return undefined;
+  const day = date => days[date]?.imported ?? 0, before = (date, time) => day(date) * (shares[`${date} ${time}`] ?? 0);
+  return imported - before(run.from, run.start) - (run.end === '24:00' ? 0 : day(run.to) - before(run.to, run.end));
 }
